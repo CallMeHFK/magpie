@@ -4,6 +4,21 @@ All notable changes to the fnOS packaging in this fork. Upstream magpie
 changes are not duplicated here; each `fnos-vX.Y.Z` release names the
 upstream version it packages (see AGENTS/fnos release protocol).
 
+## [0.1.4800] - 2026-12-02
+
+### Changed
+
+- Track upstream [yetone/magpie v0.1.4800](https://github.com/yetone/magpie/releases/tag/v0.1.4800),
+  2504 commits past v0.1.3075. v0.1.4800 is the newest release that passes
+  the `stable-7` soak window (published 2026-11-25T15:03:44Z). The scheduled
+  sync had been failing on a `.gitignore` content conflict since 11-26;
+  this sync resolves it by hand: upstream's new ignore entries
+  (`/internal/gui/assets.zip`, `/.overlay/`, `/internal/conptypair/{amd64,arm64}/`)
+  are kept and the fork's fnOS block stays after them. No upstream code is
+  modified; `fnos/UPSTREAM_VERSION`, both compose image tags and the FPK
+  version pin 0.1.4800 (no fork revision suffix: no packaging change since
+  fnos-v0.1.3075-1).
+
 ## [0.1.3075-1] - 2026-11-06
 
 ### Changed
