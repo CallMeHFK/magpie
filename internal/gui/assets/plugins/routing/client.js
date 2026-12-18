@@ -1136,11 +1136,23 @@ function routingPage(part) {
   // after the first because the first's was
   function weighedWith(r, x) {
     const whole = wholeMembers(r, x);
-    return r.order.filter((y) => !!y.fallback === !!x.fallback && viaKey(y) === viaKey(x) && (!(x.fallback || whole) || oneMember(x, y)));
+    return r.order.filter((y) => !!y.fallback === !!x.fallback && viaKey(y) === viaKey(x) && (!(x.fallback || whole) || oneMember(r, x, y)));
   }
   const viaKey = (y) => (y.via || []).join(">");
-  // oneMember: y is of x's member of its group, in the same place
-  const oneMember = (x, y) => viaKey(y) === viaKey(x) && y.provider === x.provider && y.model === x.model && (y.fixed || "") === (x.fixed || "") && !!y.fast === !!x.fast;
+  // oneMember: y is of x's member of its group, in the same place: the
+  // same model on two pinned accounts is two members (#9671)
+  const oneMember = (r, x, y) => viaKey(y) === viaKey(x) && y.provider === x.provider && y.model === x.model && (y.fixed || "") === (x.fixed || "") && !!y.fast === !!x.fast && pinOf(r, y) === pinOf(r, x);
+  // pinOf: the account w's member of r's group is pinned to, as the seat's
+  // stable accountId has it, "" when its member serves every account
+  function pinOf(r, w) {
+    const own = String(w.accountId || "").toLowerCase();
+    if (!own) return "";
+    const id = w.provider + "/" + w.model + (w.fixed ? ":" + w.fixed : "");
+    return (r.group?.members || []).some((x) => {
+      const [model, level, acct] = splitMember(x);
+      return acct.toLowerCase() === own && model + (level ? ":" + level : "") === id;
+    }) ? own : "";
+  }
 
   // walletWhy: f, a prepaid wallet, goes before the next of its
   // provider's in its unit as it has more left (routes.byLeft, #3950)
@@ -1350,7 +1362,7 @@ function routingPage(part) {
     const f = r.order[0], x = r.order.find((y) => seat(y) === seat(w)) || r.order.find((y) => y.id === w.id);
     if (!f || !x || x === f || f.rest || f.fallback || x.fallback) return null;
     const kept = ["session", "turn", "cache"].includes(r.affinity?.why) ? "kept" : null;
-    if (r.group && x.routing && x.routing !== placeRouting(r, x) && oneMember(x, f)) return r.sealedTask ? kept : kept || "own";
+    if (r.group && x.routing && x.routing !== placeRouting(r, x) && oneMember(r, x, f)) return r.sealedTask ? kept : kept || "own";
     if (x.routing || !x.known || group(x) !== "fine") return null;
     if (!weighedWith(r, x).includes(f) || memberSplit(r, f, x)) return null;
     if (r.sealedTask || ruleWhy(r, true) || f.learns || !f.known || group(f) !== "fine" || f.useFirst && !x.useFirst) return kept;
@@ -1367,8 +1379,9 @@ function routingPage(part) {
     if (!r.group) return null;
     const fv = f.via || [], xv = x.via || [];
     const subOf = (id) => r.group.subs?.find((s) => s.id === id);
-    const at = (w, v, i) => i < v.length ? "group/" + v[i] : `${w.provider}/${w.model}${w.fixed ? ":" + w.fixed : ""}`;
-    const named = (w, v, i) => i < v.length ? subOf(v[i])?.name || v[i] : w.name || w.provider;
+    const at = (w, v, i) => i < v.length ? "group/" + v[i] : `${w.provider}/${w.model}${w.fixed ? ":" + w.fixed : ""}#${pinOf(r, w)}`;
+    // a member pinned to an account is said with it: ChatGPT (a@x)
+    const named = (w, v, i) => i < v.length ? subOf(v[i])?.name || v[i] : (w.name || w.provider) + (pinOf(r, w) && w.who ? ` (${w.who})` : "");
     let g = r.group;
     for (let i = 0; i <= Math.max(fv.length, xv.length); i++) {
       const a = at(f, fv, i), b = at(x, xv, i);
@@ -1598,7 +1611,8 @@ function routingPage(part) {
   // costText is what staying and moving were reckoned to cost the turn
   const costText = (c) => c ? " " + t("Staying is reckoned at about {stay} for the turn, moving at {move}.", { stay: usd(c.stay), move: usd(c.move) }) : "";
   // treeText is a group's models, those of a group in it in brackets after
-  // its name: a/m, Fast [b/m, c/m]
+  // its name: a/m, Fast [b/m, c/m]; a member pinned to an account has the
+  // account's name after it, a/m (Work), not its stable id (#9671)
   function treeText(g) {
     const name = (id) => g.subs?.find((s) => s.id === id)?.name || id;
     let out = "";
@@ -1610,7 +1624,8 @@ function routingPage(part) {
       while (open.length > k) { out += "]"; open.pop(); }
       if (out && !out.endsWith("[")) out += ", ";
       while (open.length < via.length) { const v = via[open.length]; out += name(v) + " ["; open.push(v); }
-      out += m;
+      const acct = memberAccount(m);
+      out += acct ? `${splitMember(m)[0]}${splitMember(m)[1] ? ":" + splitMember(m)[1] : ""} (${acct.name})` : m;
     });
     return out + "]".repeat(open.length);
   }
@@ -3026,7 +3041,16 @@ function routingPage(part) {
   function seated(r) {
     const members = r.group?.members || [];
     const key = (w) => {
-      let m = members.indexOf(w.provider + "/" + w.model + (w.fixed ? ":" + w.fixed : ""));
+      const id = w.provider + "/" + w.model + (w.fixed ? ":" + w.fixed : "");
+      const same = (x) => {
+        const [model, level] = splitMember(x);
+        return model + (level ? ":" + level : "") === id;
+      };
+      // a pinned member is the same model on one stable account, not the
+      // first member of its provider (#9671): that pin's place, else the
+      // member that serves every account
+      const pin = pinOf(r, w);
+      let m = members.findIndex((x) => same(x) && splitMember(x)[2].toLowerCase() === pin);
       if (m < 0) m = members.findIndex((x) => x.startsWith(w.provider + "/"));
       return [w.fallback ? 1 : 0, m < 0 ? members.length : m, w.name || w.provider, w.aside ? 1 : 0, rankOf(w), w.who || "", w.id];
     };
@@ -3707,7 +3731,16 @@ function routingPage(part) {
     const name = g ? g.name : f?.name || r.provider, tail = (g ? " · " + t("routing group") : "")
       + (none ? (r.done ? "" : " · " + waitWord(r)) : " · " + t(on === 1 ? "one on" : "{n} on", { n: on }))
       + (many > 1 ? " · " + t("{n} agents at once", { n: many }) : "");
-    if (what.childElementCount !== 2 || what.firstChild.textContent !== name || what.lastChild.textContent !== tail) what.replaceChildren(el("b", "", name), el("span", "", tail));
+    // its name opens its settings (KaCli Core H on Discord): a group's
+    // editor, or its provider's
+    const pid = !g && f && providers?.providers?.some((x) => x.id === ownOf(f)) ? ownOf(f) : "";
+    const open = g ? "group\u0000" + g.id : pid ? "provider\u0000" + pid : "";
+    if (what.childElementCount !== 2 || what.firstChild.textContent !== name || what.lastChild.textContent !== tail || (what.firstChild.dataset.to || "") !== open) {
+      const b = el("b", "", name);
+      if (g) opens(b, "group", g.id, t("Edit routing group {name}", { name }));
+      else if (pid) opens(b, "provider", pid, t("Open {name} in Providers", { name }));
+      what.replaceChildren(b, el("span", "", tail));
+    }
     // keys that read their own windows are weighed as accounts are
     setText(mode, none ? noneWhy(r) : lone ? t(LONE) : g && routing === "order" ? t(GROUP_ORDER) : g && routing === "weight" ? t(GROUP_WEIGHT) : t(!routing && f?.kind === "key" && !r.order.some((x) => x.known) && !g ? KEYS_SMART : m[1]));
     holdMode();
@@ -3783,6 +3816,65 @@ function routingPage(part) {
     void row.offsetWidth;
     row.classList.add("rt-found");
     row.querySelector(".segs .opt.on")?.focus({ preventScroll: true });
+  }
+  // opens makes a name a way to its settings (openNamed): a group's
+  // editor, a provider's, or a model lit among its provider's
+  function opens(e, kind, id, title, model = "") {
+    e.className = "rt-open";
+    e.dataset.to = kind + "\u0000" + id;
+    if (model) e.dataset.model = model;
+    e.tabIndex = 0;
+    e.setAttribute("role", "button");
+    e.title = title;
+  }
+  // ownOf: the provider a seat's settings are under; Codex's own sign-in
+  // (relayed as Codex sent it) is the codex provider's, as signInAgain has
+  function ownOf(w) { return w.provider === "openai" && w.agent === "codex" ? "codex" : w.provider; }
+  // openNamed opens what b names: a group's editor, or a provider's (a
+  // modal) with the model's chip lit. The chip is moved into sight only
+  // as the reader's click asked (scrollOnPurpose), else lit where it is.
+  async function openNamed(e, b) {
+    const [kind, id] = b.dataset.to.split("\u0000"), model = b.dataset.model;
+    const asked = window.scrollOnPurpose?.(e, 3000);
+    if (kind === "group") return window.routingOpenGroup?.(id, null, asked);
+    await openProvider(id);
+    // the editor is drawn, and again as the list comes in: lit once the
+    // same one is there a moment later (as finder.js has it). A chip in a
+    // list filtered or cut short (#685) is filtered to.
+    const ed = () => (editing === id ? $("#modal:not(.out) .editor") : null);
+    const at = () => (model && ed()?.querySelector(`.mchip[data-model="${CSS.escape(model)}"]`)) || ed();
+    let n = null, asks = 0;
+    for (let i = 0; i < 40; i++) {
+      const m = at();
+      if (m && m === n && (!model || m.matches(".mchip") || asks > 4)) break;
+      if (model && m && !m.matches(".mchip") && m === n && !asks++) {
+        const q = m.querySelector(".models input");
+        if (q) { q.value = model; q.dispatchEvent(new Event("input")); }
+      } else if (asks) asks++;
+      n = m;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    if (!n || n !== at()) return;
+    if (asked && n.matches(".mchip")) {
+      n.scrollIntoView({ block: "center" });
+      window.arrived?.($("#modal .ebody") || $("#modal"));
+    }
+    n.classList.remove("find-lit");
+    void n.offsetWidth;
+    n.classList.add("find-lit");
+  }
+  {
+    const v = $("#view-routing");
+    v?.addEventListener("click", (e) => {
+      const b = e.target.closest?.(".rt-open[data-to]");
+      if (b) { e.stopPropagation(); openNamed(e, b); }
+    });
+    v?.addEventListener("keydown", (e) => {
+      const b = (e.key === "Enter" || e.key === " ") && e.target.closest?.(".rt-open[data-to]");
+      if (!b) return;
+      e.preventDefault();
+      openNamed(e, b);
+    });
   }
   // on both pages: a request's group, and a group or provider named in
   // another group's card
@@ -6464,11 +6556,27 @@ function routingPage(part) {
         // for its icon again whether or not patch keeps the old one, five
         // icons a second over the app's asset server, each a new SVG
         // document in the webview (freefcw on X, 11-09)
-        const key = [ic, nm, mode].join("\u0000");
+        // its name opens its editor, and it can be switched off for a
+        // while from here (KaCli Core H on Discord): once its provider is
+        // in the list, so neither is a way to nothing
+        const own = ownOf(w), has = !!providers?.providers?.some((x) => x.id === own);
+        const key = [ic, nm, mode, has].join("\u0000");
         let h = provHeads.get(prov)?.key === key ? provHeads.get(prov).h : null;
         if (!h) {
           h = el("div", "rt-prov");
-          h.append(icon(ic), el("b", "", nm));
+          const b = el("b", "", nm);
+          h.append(icon(ic), b);
+          if (has) {
+            opens(b, "provider", own, t("Open {name} in Providers", { name: nm }));
+            const off = el("button", "text quiet rt-off", t("Switch off"));
+            off.type = "button";
+            off.title = t("Stop using this provider");
+            off.onclick = (e) => {
+              const p = providers?.providers?.find((x) => x.id === own);
+              if (p && !p.off) providerOffFor(e, off, p);
+            };
+            h.append(off);
+          }
           if (mode !== null) {
             const s = el("span", "", mode);
             goTo(s, "pool:" + prov, nm);
@@ -6496,7 +6604,11 @@ function routingPage(part) {
       const row = el("div", "rt-act");
       const name = el("div", "nm");
       // a provider's own row: its model, the provider's name is the heading
-      if (w.kind === "provider") name.append(el("b", "", w.model || w.name));
+      if (w.kind === "provider") {
+        const b = el("b", "", w.model || w.name);
+        if (w.model && providers?.providers?.some((x) => x.id === w.provider)) opens(b, "model", w.provider, t("Show {model} in {name}'s models", { model: w.model, name: w.name || w.provider }), w.model);
+        name.append(b);
+      }
       else name.append(el("b", "", whoOnly(w)), el("span", "", planName(w.plan) || (w.kind === "key" ? t("API key") : "")));
       let st, cls = "", asOf = "", carded = false, readError = "";
       const resting = a.rest && at(a.rest.until) > n, grid = winsBy.get(a);
@@ -14402,7 +14514,10 @@ function routingPage(part) {
     hues(pAg);
     pDst = pPlace(pDst, [...dst.keys()].slice(0, P_SIDE));
     const keep = new Set();
-    pFrom.replaceChildren(...pAg.map((id) => {
+    // the places and what they say are put in only where they changed, as
+    // the tab's rows are (prKids): a name under the pointer keeps its tooltip
+    const fill = (node, kids) => { if (kids.length !== node.childNodes.length || kids.some((k, i) => !k.isEqualNode(node.childNodes[i]))) node.replaceChildren(...kids); };
+    prKids(pFrom, pAg.map((id) => {
       const n = pNode("a:" + id);
       keep.add("a:" + id);
       const r = byOf.get(id), ag = agentOf(r.agent);
@@ -14411,11 +14526,11 @@ function routingPage(part) {
       n.wire.style.setProperty("--agent", hueOf(id));
       const nm = el("span", "ps-name", whoText(r));
       if (nodeComputer(r)) nm.append(el("small", "", nodeComputer(r)));
-      n.node.replaceChildren(icon(ag?.icon || "generic"), nm);
-      n.node.title = [...callerLines(r), ...foldersOf(recent.filter((x) => srcOf(x) === id).slice(0, 20).reverse()).map((f) => t("Folder") + ": " + f)].join("\n");
+      fill(n.node, [icon(ag?.icon || "generic"), nm]);
+      setAttr(n.node, "title", [...callerLines(r), ...foldersOf(recent.filter((x) => srcOf(x) === id).slice(0, 20).reverse()).map((f) => t("Folder") + ": " + f)].join("\n"));
       return n.node;
     }));
-    pTo.replaceChildren(...pDst.map((k) => {
+    prKids(pTo, pDst.map((k) => {
       const n = pNode("d:" + k), d = dst.get(k);
       keep.add("d:" + k);
       n.node.className = "ps-node ps-dst " + (d.how || "ok");
@@ -14424,8 +14539,8 @@ function routingPage(part) {
       const name = el("span", "ps-name");
       name.append(el("span", "ps-of", d.name));
       if (d.sub) name.append(el("small", "", d.sub));
-      n.node.replaceChildren(el("i"), name);
-      n.node.title = d.sub ? `${d.name} · ${d.sub}` : d.name;
+      fill(n.node, [el("i"), name]);
+      setAttr(n.node, "title", d.sub ? `${d.name} · ${d.sub}` : d.name);
       return n.node;
     }));
     for (const [k, n] of pNodes) if (!keep.has(k)) { n.wire.remove(); pNodes.delete(k); }
@@ -14573,10 +14688,26 @@ function routingPage(part) {
   // ~20 MB a minute under 1 request a second, 265k nodes in 11 minutes,
   // and GBs over a day.
   let pShape = "";
+  // What the tab shows is kept from one draw to the next and made what the
+  // new draw says in place (morphRow): its head, the requests' list, each
+  // request's row (by its id) and the group pickers while they say the same.
+  // With a request under way the trace answers about four times a second,
+  // and the tab drawn from new nodes for each answer put a new row under a
+  // still pointer every time, its hover shade gone and back and its tooltip
+  // closed (windy on Discord: 光标悬浮在会话队列那里，会有闪烁)
+  let prHead = null, prPicks = null;
+  const prList = el("div", "pr-list"), prRows = new Map(); // request id → its row
+  // prKids puts nodes in box in this order, moving only those out of place:
+  // replaceChildren takes every child out and puts it back, the one under
+  // the pointer too
+  function prKids(box, nodes) {
+    nodes.forEach((n, i) => { if (box.childNodes[i] !== n) box.insertBefore(n, box.childNodes[i] || null); });
+    while (box.childNodes.length > nodes.length) box.lastChild.remove();
+  }
   function renderPanel(counted) {
     if (!pBox) return;
     if (counted && (!todayAt || performance.now() - todayAt > 5e3)) loadToday();
-    const picks = panelPicks();
+    let picks = panelPicks();
     const rs = [...routes.values()].sort((a, b) => b.id - a.id).slice(0, P_ROWS);
     const shape = [offMsg, loaded, rs.length, picks?.childElementCount || 0, !!today].join("|");
     if (document.hidden && shape === pShape) { pStale = true; return; }
@@ -14594,7 +14725,13 @@ function routingPage(part) {
     open.type = "button";
     open.onclick = (e) => { api("window/main?view=routing", {}); e.currentTarget.blur(); };
     head.append(el("span", anyLive() ? "rt-livedot on" : "rt-livedot"), sum, el("span", "grow"), open);
-    const out = [head];
+    // Open Routing's handler is the same in every draw: the first one's stays
+    if (prHead) morphRow(prHead, head); else prHead = head;
+    const out = [prHead];
+    // a picker's button reads its group's latest options (prPickOf), so one
+    // that says the same is kept as it is
+    if (picks && prPicks?.isEqualNode(picks)) picks = prPicks;
+    prPicks = picks;
     if (picks) out.push(picks);
     if (!offMsg && loaded && rs.length) out.push(pStage);
     if (offMsg) out.push(el("p", "pr-none", t(offMsg)));
@@ -14604,11 +14741,17 @@ function routingPage(part) {
       p.append(el("b", "", t("No request yet")), t("Every request an agent sends to magpie shows up here, routed for real."));
       out.push(p);
     } else {
-      const list = el("div", "pr-list");
-      for (const r of rs) list.append(panelRow(r));
-      out.push(list);
+      // a row's handler opens its request, the same in every draw
+      prKids(prList, rs.map((r) => {
+        const neu = panelRow(r), old = prRows.get(r.id);
+        if (!old) { prRows.set(r.id, neu); return neu; }
+        morphRow(old, neu);
+        return old;
+      }));
+      out.push(prList);
     }
-    pBox.replaceChildren(...out);
+    for (const id of prRows.keys()) if (!rs.some((r) => r.id === id)) prRows.delete(id);
+    prKids(pBox, out);
     if (v.scrollTop !== keep) v.scrollTop = keep;
     pDraw();
     pWake();
@@ -14640,6 +14783,7 @@ function routingPage(part) {
   // Jerell.OvO on Discord): CC Switch's one provider on at a time, from
   // the tray. A row a group of two or more that is on, its picked
   // member a button that opens the members as a menu.
+  const prPickOf = new Map(); // group id → its picker's latest options
   function panelPicks() {
     const gs = (groups?.groups || []).filter((g) => g.routing === "manual" && !g.hidden && !g.disabled && g.members.length > 1);
     if (!gs.length) return null;
@@ -14655,14 +14799,17 @@ function routingPage(part) {
         const note = [memberNote(id), speedIn(g, id), info && !info.ready && t("no provider serves it now")].filter(Boolean).join(" · ");
         return { value: id, label: memberName(id), note, icon: m?.icon || offOf(id)?.icon || info?.icon, icons: s && groupIcons(s), free: freeIn(g, id), group: s || info?.group ? ROUTING_GROUPS : m?.providerName || info?.name || "", ref: m?.id };
       });
-      const b = modelButton("set", { value: picked, options, any: false, onPick: async (id) => {
+      const o = { value: picked, options, any: false, onPick: async (id) => {
         if (id === picked) return;
         try {
           groups = groupsFrom(await api("groups/pick", { id: g.id, pick: id }));
           renderPanel();
           load(); // the gateway's model list, the agents' pickers
         } catch (err) { status(err.message, "err"); }
-      } });
+      } };
+      prPickOf.set(g.id, o);
+      const b = modelButton("set", o);
+      b.onclick = (ev) => openModelPicker(b, ev, prPickOf.get(g.id));
       b.setAttribute("aria-label", t("Model every request goes to") + " · " + g.name);
       b.title = t("Every request goes to {name}", { name: memberLabel(g, picked) });
       row.append(el("span", "pr-gname", g.name), b);

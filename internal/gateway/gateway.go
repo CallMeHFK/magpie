@@ -1065,6 +1065,10 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	s.lnMu.Unlock()
 	recordListening(ln.Addr())
 	defer forgetListening()
+	// a reading made in this process is told here, not relayed to
+	// another magpie (told_owner.go)
+	servingHere.Add(1)
+	defer servingHere.Add(-1)
 	// the keys out of credit a magpie before this one rested go on
 	// resting, and climb on from their rung (rest_store.go)
 	loadRests()
@@ -1379,6 +1383,9 @@ func (s *Server) routes() *routeMux {
 	// a rest lifted from a magpie here that doesn't serve the gateway
 	// (unrest_owner.go)
 	mux.HandleFunc("POST "+UnrestPath, s.unrestAsked)
+	// and a reading's word on an account, made there (told_owner.go)
+	mux.HandleFunc("GET "+ToldPath, s.toldAsked)
+	mux.HandleFunc("POST "+ToldPath, s.toldAsked)
 	mux.HandleFunc("GET "+routeSnapshotPath, s.routeSnapshot)
 	mux.HandleFunc("GET "+routeEventsPath, s.routeEvents)
 	mux.HandleFunc("GET /v1/magpie/concurrency", s.concurrency)
@@ -1991,7 +1998,7 @@ type modelRows struct {
 // key, as they are the user's own settings.
 func newModelRows(r *http.Request, shown []provider.Entry) modelRows {
 	told := local(r) || sharedWith(r)
-	rs := modelRows{tiers: codexTiers(shown), prices: told && r.Header.Get(provider.PricesHeader) != ""}
+	rs := modelRows{tiers: codexTiersFor(agentOf(r), shown), prices: told && r.Header.Get(provider.PricesHeader) != ""}
 	if told {
 		rs.priceOf = provider.EntryPricer(settings.Shared(), provider.GroupFinder())
 	}
@@ -3473,7 +3480,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	// the log has the body as it went: masked, or as written where it
 	// went so
 	logBody := func(b []byte) {
-		call.RequestBody, call.RequestTruncated = keptRequestBody(b)
+		call.RequestBody, call.RequestTruncated = s.keptRequestBody(b)
 		if wholeBodies {
 			call.wholeIn = b
 		}
@@ -5126,7 +5133,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 					held = true
 				}
 				_, ended, back := s.lanes.out(c.who())
-				if nearCapAgain(r.Context(), c, nearUsed, nearAhead, held, ended) {
+				if nearCapAgain(r.Context(), c, nearUsed, nearAhead, held, ended, back > s.lanes.inReading(c.who())) {
 					// every turn back before it was read is in it
 					s.readTold(c.who(), back)
 				}
@@ -13394,14 +13401,15 @@ func developerAsSystem(body []byte) []byte {
 
 // sessionHeaders are where agents already name their conversation: OpenCode
 // (to its own gateway, and to everyone else), Pi, Codex, Claude Code,
-// WorkBuddy / CodeBuddy (X-Conversation-ID), DSH (#2505) and Grok Build
-// (grokSessionHeader). Read through sessionIn, which knows the one request
-// that carries a session's header and is not its turn.
+// WorkBuddy / CodeBuddy (X-Conversation-ID), DSH (#2505), MiniMax Code
+// (X-Mavis-Session-Id, the id its history folder is named by) and Grok
+// Build (grokSessionHeader). Read through sessionIn, which knows the one
+// request that carries a session's header and is not its turn.
 var sessionHeaders = []string{
 	"x-opencode-session", "x-session-affinity", "x-session-id",
 	"session_id", "session-id", "x-claude-code-session-id",
 	"x-conversation-id", "x-deepseek-harness-session-id",
-	grokSessionHeader,
+	"x-mavis-session-id", grokSessionHeader,
 }
 
 // grokSessionHeader is where Grok Build names its session. A turn's

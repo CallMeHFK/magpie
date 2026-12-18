@@ -23,6 +23,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/catalog"
@@ -205,6 +207,11 @@ type Provider struct {
 	// Code's own sign-in, which magpie still moves: the gateway serves no
 	// request on them (KeptToAgent; myduso on Discord).
 	SwitchOnly bool `json:"switchOnly,omitempty"`
+	// Isolated, on Claude's subscription, keeps every account in magpie's
+	// own config directories and Claude Code's own sign-in out of magpie's
+	// reach: never read, written or switched (claude_isolated.go, #9811).
+	// It is this computer's own, as SwitchOnly is.
+	Isolated bool `json:"isolated,omitempty"`
 	// RestartApp, on Codex's subscription, has magpie restart the Codex
 	// app's own app-server for a change it makes by itself that the app
 	// works without: the switch back once the account it moved off has
@@ -912,6 +919,11 @@ type Provider struct {
 	// routing group or fallback goes to it, and its balance isn't asked,
 	// until it is switched on again (#163) — for a key out of quota.
 	Off bool `json:"off,omitempty"`
+	// OffUntil is when a provider switched off for a while is on again by
+	// itself (RFC 3339, provider_off_until.go; KaCli Core H on Discord), as
+	// a key's or an account's timed stop: "" while it is on, or off until
+	// switched on by hand.
+	OffUntil string `json:"offUntil,omitempty"`
 	// Contexts is how long a request the user says a model takes, in
 	// tokens, over what the vendor or models.dev says: by model id, "*"
 	// for all the provider's models. Agents are told it.
@@ -1351,6 +1363,11 @@ func allProviders() []Provider {
 		a = withFormerPicks(a)
 		out = append(out, a)
 	}
+	if own.timed {
+		// and a provider's, its own or a signed-in account's picks
+		// (provider_off_until.go)
+		wakeProvidersDue(out, offClock())
+	}
 	return ordered(out, own.order)
 }
 
@@ -1360,8 +1377,8 @@ type ownFile struct {
 	own   []Provider
 	picks map[string]Provider
 	order []string
-	// timed: a key of own is off for a while (keysTimed), so a build
-	// looks for one whose time is up
+	// timed: a key of own, or a provider, is off for a while (keysTimed,
+	// providersTimed), so a build looks for one whose time is up
 	timed bool
 }
 
@@ -1377,7 +1394,7 @@ func ownStored() ownFile {
 	if err != nil {
 		f := load()
 		own, picks := ownOf(f)
-		return ownFile{own, picks, f.Order, keysTimed(own)}
+		return ownFile{own, picks, f.Order, keysTimed(own) || providersTimed(own, picks)}
 	}
 	return f
 }
@@ -1388,7 +1405,7 @@ func parseOwn(b []byte) (ownFile, error) {
 		return ownFile{}, err
 	}
 	own, picks := ownOf(f)
-	return ownFile{own, picks, f.Order, keysTimed(own)}, nil
+	return ownFile{own, picks, f.Order, keysTimed(own) || providersTimed(own, picks)}, nil
 }
 
 // ownOf is f's providers of the user's own, and the model picks it keeps
@@ -1427,7 +1444,9 @@ func withPicks(a, pk Provider) Provider {
 func accountSettings(a, pk Provider) Provider {
 	a.PickedFrom, a.Delisted, a.DelistedAt = pk.PickedFrom, pk.Delisted, pk.DelistedAt
 	a.Models, a.Unlisted, a.Off, a.Fallback, a.Routing, a.Affinity, a.KeepLogin, a.KeepLoginAs, a.Contexts, a.Family = pk.Models, pk.Unlisted, pk.Off, pk.Fallback, pk.Routing, pk.Affinity, pk.KeepLogin, pk.KeepLoginAs, pk.Contexts, pk.Family
+	a.OffUntil = pk.OffUntil // a timed stop (provider_off_until.go)
 	a.SwitchOnly, a.RestartApp, a.AutoSwitch, a.AutoSwitchSet = pk.SwitchOnly, pk.RestartApp, pk.AutoSwitch, pk.AutoSwitchSet
+	a.Isolated = pk.Isolated
 	a.Sink, a.NoModels, a.BestInFamily, a.FreeOnly = pk.Sink, pk.NoModels, pk.BestInFamily, pk.FreeOnly
 	a.NativeCompaction = pk.NativeCompaction
 	// ChatGPT's socket=, and a Copilot account's socket=off (#9074)
@@ -1544,17 +1563,37 @@ func lookIn(all []Provider, id string) *Provider {
 	if i := slices.IndexFunc(all, func(p Provider) bool { return p.ID == q }); i >= 0 {
 		return &all[i]
 	}
-	for _, p := range all {
-		if strings.ToLower(p.Name) == q {
+	// by index, and copied only when found: ranged by value and returned
+	// by address, every provider looked at was copied to the heap, some
+	// 8 MB of what 16 GUI polls allocated in a sandbox
+	for i := range all {
+		if lowerIs(all[i].Name, q) {
+			p := all[i]
 			return &p
 		}
 	}
-	for _, p := range all {
-		if slices.Contains(p.Was, q) {
+	for i := range all {
+		if slices.Contains(all[i].Was, q) {
+			p := all[i]
 			return &p
 		}
 	}
 	return nil
+}
+
+// lowerIs is strings.ToLower(s) == lower without making the lowered
+// string, which lookIn made for every provider it looked at by name. Each
+// of s's runes lowered as ToLower lowers it (an invalid byte read as
+// U+FFFD, as ToLower writes it) is the next rune of lower.
+func lowerIs(s, lower string) bool {
+	for _, r := range s {
+		got, n := utf8.DecodeRuneInString(lower)
+		if n == 0 || got == utf8.RuneError && n == 1 || got != unicode.ToLower(r) {
+			return false
+		}
+		lower = lower[n:]
+	}
+	return lower == ""
 }
 
 // readElsewhere says, for a provider not found, that this magpie reads its
@@ -1668,6 +1707,9 @@ func save(p Provider, picked bool) error {
 	}
 	p = normalize(p)
 	p.IconURL = "" // import-only: never stored
+	if !p.Off {
+		p.OffUntil = "" // a time is only an off provider's
+	}
 	// where a picture came from goes only with that picture
 	if p.IconFrom = strings.TrimSpace(p.IconFrom); !strings.HasPrefix(p.Icon, iconPrefix) {
 		p.IconFrom = ""
@@ -3314,7 +3356,8 @@ func SetOff(id string, off bool) error {
 	if err != nil {
 		return err
 	}
-	p.Off = off
+	// by hand: on, or off until switched on again, keeps no time
+	p.Off, p.OffUntil = off, ""
 	return Save(*p)
 }
 
