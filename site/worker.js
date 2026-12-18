@@ -33,6 +33,12 @@
 //                          the contributors page, its table put in from
 //                          public/contributors/<lang>.html (credits-cli.mjs
 //                          wall, at each deploy)
+//   /c/<id>                a contributor's card (cards.js), from
+//                          public/contributors/c/<id>.json
+//   /cards                 every card at once, a deck in WebGL (cards.js
+//                          deckPage, public/deck.js)
+//   /c/<id>/og.jpg         its link preview's picture, drawn by headless
+//                          Chrome (BROWSER) and kept in R2 (CARDS)
 //   /download              the Apple Silicon dmg
 //   /download/mac-arm64    the same;  /download/mac-intel  the Intel dmg
 //   /download/windows      the Windows app (x64);  /download/windows-arm64
@@ -61,6 +67,17 @@
 //                          shared artifacts: a page a magpie user shared,
 //                          and sharing, updating and taking one down
 //                          (shares.js); a.usemagpie.ai serves their files
+//   /g/<id>, /groups, /api/groups, /api/groups/<id>, /api/groups/report,
+//   /api/groups/like       shared routing groups: a group's page and the
+//                          gallery, and sharing, listing, counting and
+//                          liking them (groups.js)
+//   /r/<id>, /i/<id>, /rules, /instructions, /api/library/<kind>,
+//   /api/library/<kind>/<id>, /api/library/report, /api/library/like
+//                          shared rules and instructions: an item's page and
+//                          the markets, and sharing, listing, counting and
+//                          liking them (libshares.js); /r/<id> is a rule's
+//                          page only for a 12-letter id, so the PostHog
+//                          relay's /r/ paths below are not reached
 //
 // Everything else is the static site in public/.
 
@@ -70,6 +87,13 @@ import { SPONSORS } from "./sponsors.js";
 import { serve as serveFile, held, onR2, mirror, githubFile } from "./files.js";
 import { handle as pluginStats, prune as prunePlugins } from "./pluginstats.js";
 import { api as shareAPI, page as sharePage, content as shareContent, prune as pruneShares, CONTENT as SHARE_HOST } from "./shares.js";
+import { api as groupAPI, page as groupPage, prune as pruneGroups } from "./groups.js";
+import { api as libraryAPI, page as libraryPage, prune as pruneLibrary } from "./libshares.js";
+import { api as liveAPI, ShareLive } from "./live.js";
+import { page as cardPage, ogImage as cardPicture, deckPage } from "./cards.js";
+
+// each shared page's data and room (live.js)
+export { ShareLive };
 
 const REPO = "yetone/magpie-releases";
 const SITE = "https://usemagpie.ai";
@@ -104,9 +128,34 @@ export default {
       url.hostname = url.hostname.slice(4);
       return Response.redirect(url.toString(), 301);
     }
-    if (url.pathname === "/api/shares" || url.pathname.startsWith("/api/shares/")) return shareAPI(req, env, ctx);
+    if (url.pathname.startsWith("/api/visitors") || url.pathname.startsWith("/api/shares/")) {
+      const got = await liveAPI(req, env, ctx);
+      if (got) return got;
+    }
+    // a path neither knows (a malformed id, an unknown call) is a 404,
+    // not a Worker exception
+    if (url.pathname === "/api/shares" || url.pathname.startsWith("/api/shares/"))
+      return (await shareAPI(req, env, ctx)) || Response.json({ error: "no such call" }, { status: 404 });
     if (url.pathname.startsWith("/a/")) {
       const got = await sharePage(req, env);
+      if (got) return got;
+    }
+    if (url.pathname === "/api/groups" || url.pathname.startsWith("/api/groups/")) return groupAPI(req, env, ctx);
+    if (url.pathname.startsWith("/g/") || url.pathname === "/groups" || url.pathname === "/groups/") {
+      const got = await groupPage(req, env);
+      if (got) return got;
+    }
+    if (url.pathname === "/api/library" || url.pathname.startsWith("/api/library/")) return libraryAPI(req, env, ctx);
+    if (/^\/(r|i)\/[a-z2-7]{12}\/?$/.test(url.pathname) || /^\/(rules|instructions)\/?$/.test(url.pathname)) {
+      const got = await libraryPage(req, env);
+      if (got) return got;
+    }
+    if (url.pathname === "/cards" || url.pathname === "/cards/") {
+      const got = await deckPage(req);
+      if (got) return got;
+    }
+    if (url.pathname.startsWith("/c/")) {
+      const got = (await cardPicture(req, env, ctx)) || (await cardPage(req, env, ctx));
       if (got) return got;
     }
     if (url.pathname === "/api/plugins/tagged") return taggedPlugins(ctx);
@@ -230,14 +279,17 @@ export default {
   },
   // the crons (wrangler.jsonc's triggers): every quarter hour the ledger
   // the Stable channel is chosen from, then the day's Daily pick, and
-  // Discover's old counts pruned; every five minutes the newest, the
-  // Stable and the Daily release's files into R2
+  // Discover's, shared groups' and the library's old counts pruned; every
+  // five minutes the newest, the Stable and the Daily release's files into
+  // R2
   async scheduled(event, env, ctx) {
     if (event.cron === MIRROR_CRON) ctx.waitUntil(keepFiles(ctx, env));
     else {
       ctx.waitUntil(keepLedger(env, Date.now()).catch((e) => console.log("ledger", String(e))).then(() => keepDaily(env, Date.now())));
       ctx.waitUntil(prunePlugins(env));
       ctx.waitUntil(pruneShares(env).catch((e) => console.log("shares", String(e))));
+      ctx.waitUntil(pruneGroups(env).catch((e) => console.log("groups", String(e))));
+      ctx.waitUntil(pruneLibrary(env).catch((e) => console.log("library", String(e))));
     }
   },
 };
@@ -421,11 +473,14 @@ export async function relay(req, url) {
 // cookieless, since cookieless drops the address before GeoIP and the
 // country with it. It sends page views and leaves, clicks (autocapture,
 // for heatmaps, dead clicks too), Web Vitals and network timings, uncaught
-// errors, and a session recording with every input masked; the recording
+// errors, and a session recording with every input masked and every
+// [data-no-record] element left out (the contributors table's ~47,000
+// elements and the replay's canvas, which would otherwise be copied whole
+// at load and again at every change, at a cost a visitor feels); the recording
 // and the rest of the project's settings come from its remote config, so
 // flags aren't turned off. Nothing is loaded under Do Not Track or Global
 // Privacy Control. Its project is the daily count's.
-const WEB_ANALYTICS = `<script>if(!(navigator.doNotTrack=="1"||window.doNotTrack=="1"||navigator.globalPrivacyControl)){!function(t,e){var o,n,p,r;e.__SV||(window.posthog&&window.posthog.__loaded)||(window.posthog=e,e._i=[],e.init=function(i,s,a){function g(t,e){var o=e.split(".");2==o.length&&(t=t[o[0]],e=o[1]),t[e]=function(){t.push([e].concat(Array.prototype.slice.call(arguments,0)))}}(p=t.createElement("script")).type="text/javascript",p.crossOrigin="anonymous",p.async=!0,p.src=s.api_host.replace(".i.posthog.com","-assets.i.posthog.com")+"/static/array.js",(r=t.getElementsByTagName("script")[0]).parentNode.insertBefore(p,r);var u=e;for(void 0!==a?u=e[a]=[]:a="posthog",u.people=u.people||[],u.toString=function(t){var e="posthog";return"posthog"!==a&&(e+="."+a),t||(e+=" (stub)"),e},u.people.toString=function(){return u.toString(1)+" (stub)"},o="capture register unregister opt_out_capturing opt_in_capturing has_opted_out_capturing set_config".split(" "),n=0;n<o.length;n++)g(u,o[n]);e._i.push([i,s,a])},e.__SV=1)}(document,window.posthog||[]);posthog.init("${POSTHOG_KEY}",{api_host:location.origin+"/r",ui_host:"https://us.posthog.com",persistence:"localStorage",person_profiles:"identified_only",capture_pageview:true,capture_pageleave:true,autocapture:true,enable_heatmaps:true,capture_dead_clicks:true,capture_exceptions:true,capture_performance:{web_vitals:true,network_timing:true},session_recording:{maskAllInputs:true},disable_surveys:true,respect_dnt:true})}</script>`;
+const WEB_ANALYTICS = `<script>if(!(navigator.doNotTrack=="1"||window.doNotTrack=="1"||navigator.globalPrivacyControl)){!function(t,e){var o,n,p,r;e.__SV||(window.posthog&&window.posthog.__loaded)||(window.posthog=e,e._i=[],e.init=function(i,s,a){function g(t,e){var o=e.split(".");2==o.length&&(t=t[o[0]],e=o[1]),t[e]=function(){t.push([e].concat(Array.prototype.slice.call(arguments,0)))}}(p=t.createElement("script")).type="text/javascript",p.crossOrigin="anonymous",p.async=!0,p.src=s.api_host.replace(".i.posthog.com","-assets.i.posthog.com")+"/static/array.js",(r=t.getElementsByTagName("script")[0]).parentNode.insertBefore(p,r);var u=e;for(void 0!==a?u=e[a]=[]:a="posthog",u.people=u.people||[],u.toString=function(t){var e="posthog";return"posthog"!==a&&(e+="."+a),t||(e+=" (stub)"),e},u.people.toString=function(){return u.toString(1)+" (stub)"},o="capture register unregister opt_out_capturing opt_in_capturing has_opted_out_capturing set_config".split(" "),n=0;n<o.length;n++)g(u,o[n]);e._i.push([i,s,a])},e.__SV=1)}(document,window.posthog||[]);posthog.init("${POSTHOG_KEY}",{api_host:location.origin+"/r",ui_host:"https://us.posthog.com",persistence:"localStorage",person_profiles:"identified_only",capture_pageview:true,capture_pageleave:true,autocapture:true,enable_heatmaps:true,capture_dead_clicks:true,capture_exceptions:true,capture_performance:{web_vitals:true,network_timing:true},session_recording:{maskAllInputs:true,blockSelector:"[data-no-record]"},disable_surveys:true,respect_dnt:true})}</script>`;
 const BEACON = WEB_ANALYTICS;
 
 // The contributors page: its #wall gets the table credits-cli.mjs rendered
@@ -1065,11 +1120,41 @@ export async function keepLedger(env, now) {
     return rels;
   };
   const first = await page(1);
-  if (!first) for (const r of (await fromFeed()) || []) got.set(r.version, r);
+  const feed = first ? null : await fromFeed();
+  for (const r of feed || []) got.set(r.version, r);
   // a hole (the cron stopped for a day): the pages after the first until
   // one meets what the ledger had
-  let n = 1;
-  for (let last = first; last && last.length === 100 && had.size && !last.some((r) => had.has(r.version)) && asks < LEDGER_PAGES; ) last = await page(++n);
+  let n = 1, last = first, read = first;
+  while (last && last.length === 100 && had.size && !last.some((r) => had.has(r.version)) && asks < LEDGER_PAGES) if ((last = await page(++n))) read = last;
+  // one LEDGER_PAGES asks (or a page that couldn't be read) don't get
+  // across, or the feed's ten over a ledger they don't meet, stays a hole
+  // (#8864): {v: the oldest release read above it, n: the page to go on
+  // from}, and the runs after go on there until a page meets a release
+  // the ledger had from under v. A release the ledger has from over v is
+  // one these runs read, not the other side of the hole, so v moves down
+  // to the oldest each run reads. A second hole over one still open keeps
+  // the first's v: going on from the new one reads down through both.
+  const under = (rels, v) => rels.some((r) => had.has(r.version) && newer(v, r.version));
+  const gone = (rels) => rels.length > 0 && Date.parse(rels[rels.length - 1].published) < now - LEDGER_DAYS * DAY;
+  let hole = ix.hole && typeof ix.hole.v === "string" && Number.isInteger(ix.hole.n) && ix.hole.n > 0 ? { v: ix.hole.v, n: ix.hole.n } : null;
+  const above = first ? (read.length === 100 ? read : null) : feed && feed.length >= 10 ? feed : null;
+  if (above && had.size && !above.some((r) => had.has(r.version))) hole = { v: hole ? hole.v : above[above.length - 1].version, n: !first ? 1 : last ? n + 1 : n };
+  else if (hole && first) {
+    // the pages this run read may reach under it already; past
+    // LEDGER_DAYS there is nothing left to mend; a page that couldn't be
+    // read is asked again next run
+    let k = Math.max(hole.n, n + 1), v = hole.v, done = under([...got.values()], v);
+    while (!done && asks < LEDGER_PAGES) {
+      const rels = await page(k);
+      if (!rels) break;
+      done = rels.length < 100 || under(rels, v) || gone(rels);
+      // what this walk read under v is had from the next run on
+      const low = rels.length ? rels[rels.length - 1].version : v;
+      if (newer(v, low)) v = low;
+      n = k++;
+    }
+    hole = done ? null : { v, n: k };
+  }
   // reaching back: the page where the ledger's oldest is, then on
   const oldest = () => {
     let o = null;
@@ -1096,8 +1181,7 @@ export async function keepLedger(env, now) {
   const list = [...merged.values()]
     .filter((r) => r.v && Date.parse(r.p) >= keep)
     .sort((a, b) => (newer(a.v, b.v) ? -1 : newer(b.v, a.v) ? 1 : 0));
-  const next = { list, bottom };
-  if (JSON.stringify(next) !== JSON.stringify({ list: ix.list, bottom: !!ix.bottom })) await kv.put("index", JSON.stringify(next));
+  const next = { list, bottom, ...(hole ? { hole } : {}) };
   // each day's notes, written where they changed
   const days = new Map();
   for (const r of got.values()) {
@@ -1108,6 +1192,9 @@ export async function keepLedger(env, now) {
     if (!days.has(d)) days.set(d, []);
     days.get(d).push(r);
   }
+  // Publish the index only after every day's notes are saved, so a failed
+  // bucket is reached again by the next catch-up run (#9113)
+  let booksOk = true;
   for (const [d, rels] of days) {
     const key = "notes:" + d;
     let book;
@@ -1115,7 +1202,8 @@ export async function keepLedger(env, now) {
       book = (await kv.get(key, { type: "json" })) || {};
     } catch (e) {
       console.log("ledger notes", d, e);
-      continue; // unreadable: left as it is
+      booksOk = false;
+      continue;
     }
     let changed = false;
     for (const r of rels) {
@@ -1127,8 +1215,16 @@ export async function keepLedger(env, now) {
         changed = true;
       }
     }
-    if (changed) await kv.put(key, JSON.stringify(book), { expirationTtl: (LEDGER_DAYS + 15) * 86400 });
+    if (changed) {
+      try {
+        await kv.put(key, JSON.stringify(book), { expirationTtl: (LEDGER_DAYS + 15) * 86400 });
+      } catch (e) {
+        console.log("ledger notes", d, e);
+        booksOk = false;
+      }
+    }
   }
+  if (booksOk && JSON.stringify(next) !== JSON.stringify({ list: ix.list, bottom: !!ix.bottom, ...(ix.hole ? { hole: ix.hole } : {}) })) await kv.put("index", JSON.stringify(next));
 }
 
 // fromFeed is the newest releases from GitHub's releases feed (Atom), which

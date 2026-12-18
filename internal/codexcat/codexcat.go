@@ -27,7 +27,7 @@ import (
 )
 
 // Prompt is what Codex itself sends as the instructions of a model its
-// catalog doesn't list (Apache-2.0, openai/codex rust-v0.166.0,
+// catalog doesn't list (Apache-2.0, openai/codex rust-v0.172.0,
 // models-manager/prompt.md: BASE_INSTRUCTIONS, model_info_from_slug). A
 // model_catalog_json entry has to carry its own (Codex fails the whole
 // catalog on one with neither base_instructions nor
@@ -40,7 +40,7 @@ import (
 var Prompt string
 
 // bundled is the instructions of each model in Codex's own bundled catalog
-// (rust-v0.166.0, models-manager/models.json: model_messages'
+// (rust-v0.172.0, models-manager/models.json: model_messages'
 // instructions_template), by slug, word for word; TestBundledIsCodexOwn
 // checks it against that file in testdata.
 //
@@ -325,6 +325,9 @@ type model struct {
 	// Keep doesn't carry an old catalog's over
 	MaxContext *int   `json:"max_context_window,omitempty"`
 	Tiers      []tier `json:"service_tiers"`
+	// Older app-server clients, including Lody's Codex adapter, read the
+	// legacy speed names instead of service_tiers (#7104, p1ac4).
+	SpeedTiers []string `json:"additional_speed_tiers,omitempty"`
 	// Without the search, Codex puts every MCP tool's schema (a
 	// ChatGPT sign-in's apps' among them) in every request, 190K
 	// tokens before the first word (#258); with it, they are named in
@@ -395,6 +398,12 @@ func Entries(ms []catalog.Model, after int) []any {
 	return entriesAt(ms, after, NewSessionEffort())
 }
 
+// EntriesAt is Entries for a particular Codex home's default effort,
+// instead of the home this magpie was started with.
+func EntriesAt(ms []catalog.Model, after int, effort string) []any {
+	return entriesAt(ms, after, effort)
+}
+
 func entriesAt(ms []catalog.Model, after int, effort string) []any {
 	own := CacheEntries()
 	v1 := V1()
@@ -409,6 +418,9 @@ func entriesAt(ms []catalog.Model, after int, effort string) []any {
 			// else the account's list's — not the cache's, which is what
 			// magpie last handed Codex (#674)
 			Window(e, m.Context, 0)
+			// and where the user has Codex compact it, at the percent
+			// picked for Codex, as the entries magpie makes say it
+			Compacts(e, settings.AtPercent(m.Compact, work.CompactPercent("codex")), true)
 			if v1 {
 				Stamp(e)
 			}
@@ -443,6 +455,9 @@ func entriesAt(ms []catalog.Model, after int, effort string) []any {
 			// another magpie's model: the tiers it offers its own Codex
 			// (#1234)
 			e.Tiers = namedTiers(own, m.Tiers)
+		}
+		if slices.ContainsFunc(e.Tiers, func(t tier) bool { return t.ID == "priority" }) {
+			e.SpeedTiers = []string{"fast"}
 		}
 		// an OpenAI model: a ChatGPT account's (codex/), or a group one is
 		// in (Fast, see provider.codexListed), or one a provider that seals
@@ -479,6 +494,12 @@ func entriesAt(ms []catalog.Model, after int, effort string) []any {
 				w = min(c, m.Compact)
 			}
 			e.Context = &c
+			// at the percent of that window the user picked for Codex
+			// (AgentCompactPcts), the whole window's under Full window:
+			// Codex has no percent of its own, only this limit in tokens
+			if p := work.CompactPercent("codex"); p > 0 && p < 100 {
+				w = settings.AtPercent(w, p)
+			}
 			if w < c {
 				e.AutoCompact = &w
 			}
@@ -489,6 +510,7 @@ func entriesAt(ms []catalog.Model, after int, effort string) []any {
 			// vendor's "too long" it only errors again until a manual
 			// /compact (jiangguochao666 on X). The threshold alone is
 			// one Codex compacts at (ModelInfo::auto_compact_token_limit)
+			w = settings.AtPercent(w, work.CompactPercent("codex"))
 			e.AutoCompact = &w
 		}
 		e.Truncation.Mode, e.Truncation.Limit = "tokens", 10000
@@ -667,6 +689,59 @@ func Keep(cur, b []byte) []byte {
 		return b
 	}
 	out, err := json.MarshalIndent(now, "", " ")
+	if err != nil {
+		return b
+	}
+	return out
+}
+
+// WithBareSlugs adds to magpie's list for Codex, hidden, a copy of each
+// listed entry of a ChatGPT account's own model (codex/<slug>) under its
+// bare slug, where the list has none. Out of the account's allowance
+// magpie takes Codex over and names this list, and at the reset sets the
+// model back to the bare slug and names the Codex app's own list again.
+// The app keeps the app-server it started: one started during the
+// takeover (its "退出并重新打开" asks for that) holds this list, and named
+// the model it lacks "Custom" from the reset on (realLemonawa on X,
+// #3843). Hidden, the picker offers it once. b is returned as it was when
+// there is nothing to add or it can't be read.
+func WithBareSlugs(b []byte) []byte {
+	var l struct {
+		Models []map[string]any `json:"models"`
+	}
+	d := json.NewDecoder(bytes.NewReader(b))
+	d.UseNumber()
+	if d.Decode(&l) != nil {
+		return b
+	}
+	have := make(map[string]bool, len(l.Models))
+	last := 0
+	for _, e := range l.Models {
+		slug, _ := e["slug"].(string)
+		have[slug] = true
+		if n, ok := e["priority"].(json.Number); ok {
+			if i, err := n.Int64(); err == nil && int(i) > last {
+				last = int(i)
+			}
+		}
+	}
+	n := len(l.Models)
+	for _, e := range l.Models[:n] {
+		slug, _ := e["slug"].(string)
+		bare, ok := strings.CutPrefix(slug, "codex/")
+		if v, _ := e["visibility"].(string); !ok || bare == "" || have[bare] || v == "hide" {
+			continue
+		}
+		last++
+		twin := maps.Clone(e)
+		twin["slug"], twin["visibility"], twin["priority"] = bare, "hide", last
+		l.Models = append(l.Models, twin)
+		have[bare] = true
+	}
+	if len(l.Models) == n {
+		return b
+	}
+	out, err := json.MarshalIndent(l, "", " ")
 	if err != nil {
 		return b
 	}
@@ -1216,6 +1291,14 @@ func ownEntry(raw map[string]any, id, name string, priority int) map[string]any 
 		e["effective_context_window_percent"] = effectivePct
 	}
 	e["slug"], e["display_name"], e["priority"], e["visibility"] = id, name, priority, "list"
+	// supported_in_api is Codex's word for a model it may use when it isn't
+	// signed in to ChatGPT: with an API key it keeps only those
+	// (ModelPreset::filter_by_auth in codex-rs protocol/src/openai_models.rs,
+	// and the guardian reviewer's catalog). The vendor's false is about its
+	// own API; here the model is in magpie's, which serves it to Codex,
+	// so it is true whatever the vendor wrote (#8381), as on every entry
+	// magpie makes itself: a relay's (listedEntry) and Codex's own.
+	e["supported_in_api"] = true
 	if s, _ := e["base_instructions"].(string); s == "" {
 		// an entry with model_messages alone carries its instructions
 		// there; one with neither, those official Codex sends its model
@@ -1270,11 +1353,22 @@ func listedEntry(m catalog.Model, priority int, work settings.Settings, autoRevi
 		} else if work.CompactAt > 0 {
 			w = work.Working(c)
 		}
+		// and the percent of it the user picked for Codex
+		// (AgentCompactPcts)
+		w = settings.AtPercent(w, work.CompactPercent("codex"))
 		if w < c {
 			e["auto_compact_token_limit"] = w
 		}
-	} else if w := m.Compact; w > 0 || work.CompactAt > 0 && !work.FullContext {
+	} else if w, p := m.Compact, work.CompactPercent("codex"); w > 0 || work.CompactAt > 0 && !work.FullContext || p > 0 && p < 100 {
 		w = cmp.Or(w, work.CompactAt)
+		if w == 0 || p > 0 && p < 100 {
+			// the percent picked is of the vendor's own window, else of
+			// the threshold the user set
+			if n, ok := e["context_window"].(float64); ok && n > 0 && (w == 0 || int(n) < w) {
+				w = int(n)
+			}
+			w = settings.AtPercent(w, p)
+		}
 		// no window magpie knows: the user's threshold still holds,
 		// under the vendor's own window and limit where it says them
 		if n, ok := e["context_window"].(float64); ok && n > 0 && int(n) <= w {
@@ -1342,6 +1436,19 @@ func listedEntry(m catalog.Model, priority int, work settings.Settings, autoRevi
 			e["input_modalities"] = slices.DeleteFunc(slices.Clone(in), func(x any) bool { return x == "image" })
 		}
 	}
+	// Fast, where the user said the model serves it and the vendor's
+	// entry offers no such tier (#8107: a sub2api's service_tiers: []).
+	// Only offered: Codex sends it when the user picks it
+	if m.FastOffered {
+		ts, _ := e["service_tiers"].([]any)
+		if !slices.ContainsFunc(ts, func(t any) bool { o, _ := t.(map[string]any); return o["id"] == fastTier.ID }) {
+			e["service_tiers"] = append(slices.Clone(ts), map[string]any{"id": fastTier.ID, "name": fastTier.Name, "description": fastTier.Description})
+		}
+		sp, _ := e["additional_speed_tiers"].([]any)
+		if !slices.Contains(sp, any("fast")) {
+			e["additional_speed_tiers"] = append(slices.Clone(sp), "fast")
+		}
+	}
 	if _, own := OwnSlug(m); v1 && (m.Fast || m.Seals || own) {
 		Stamp(e)
 	} else if _, ok := e["multi_agent_version"]; !ok && m.AgentsV2 {
@@ -1385,6 +1492,28 @@ func Window(e map[string]any, n, most int) {
 		e["max_context_window"] = n
 	} else if cur, ok := e["max_context_window"].(int); ok && cur < n {
 		e["max_context_window"] = n
+	}
+}
+
+// Compacts has one of Codex's own entries compact at n tokens
+// (auto_compact_token_limit), the threshold the user set for it
+// (provider.CodexNativeCompact): Codex reads no threshold for these from
+// anywhere else, and compacts at its own share of the window, past 744K
+// on a 1M one. One at or past the window, or none, leaves the entry's own;
+// cached, an entry from Codex's cache, which keeps what magpie handed it
+// last, loses the one magpie handed it there.
+func Compacts(e map[string]any, n int, cached bool) {
+	c := 0
+	switch v := e["context_window"].(type) {
+	case float64:
+		c = int(v)
+	case int:
+		c = v
+	}
+	if n > 0 && (c <= 0 || n < c) {
+		e["auto_compact_token_limit"] = n
+	} else if cached {
+		delete(e, "auto_compact_token_limit")
 	}
 }
 

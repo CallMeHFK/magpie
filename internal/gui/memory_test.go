@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -111,5 +112,84 @@ func TestMemoryStatsRoute(t *testing.T) {
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("days=%s: %d", bad, rec.Code)
 		}
+	}
+}
+
+// #7780: POST /api/memory/digest accepts {"omitWhy": true/false}, keeps
+// stored rationale in GET /api/memory, and updates published digests.
+func TestMemoryDigestOmitWhyRoute(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	mux := http.NewServeMux()
+	memoryRoutes(mux)
+
+	text, kind, scope, why := "Prefer pnpm.", memory.Preference, memory.Global, "faster installs"
+	if _, _, err := memory.Save(memory.Input{Text: &text, Kind: &kind, Scope: &scope, Why: &why}, memory.FromUser, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := memory.Publish(); err != nil {
+		t.Fatal(err)
+	}
+
+	req := func(method, path, body string) (int, memoryView) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(method, path, strings.NewReader(body)))
+		var v memoryView
+		if rec.Code == 200 {
+			if err := json.Unmarshal(rec.Body.Bytes(), &v); err != nil {
+				t.Fatalf("%s %s: %s", method, path, rec.Body)
+			}
+		}
+		return rec.Code, v
+	}
+
+	code, v := req("GET", "/api/memory", "")
+	if code != 200 || v.DigestOmitWhy {
+		t.Fatalf("initial GET /api/memory: code=%d omitWhy=%v", code, v.DigestOmitWhy)
+	}
+
+	code, v = req("POST", "/api/memory/digest", `{"omitWhy":true}`)
+	if code != 200 || !v.DigestOmitWhy || !v.Digest {
+		t.Fatalf("omitWhy=true: code=%d digest=%v omitWhy=%v", code, v.Digest, v.DigestOmitWhy)
+	}
+	if len(v.Memories) != 1 || v.Memories[0].Why != why {
+		t.Fatalf("stored Why not preserved in Memory tab view: %+v", v.Memories)
+	}
+	if d, err := memory.Digest("claude"); err != nil || strings.Contains(d, "(why:") || !strings.Contains(d, "Prefer pnpm.") {
+		t.Fatalf("digest after omitWhy=true: %q (%v)", d, err)
+	}
+
+	code, v = req("POST", "/api/memory/digest", `{"omitWhy":false}`)
+	if code != 200 || v.DigestOmitWhy {
+		t.Fatalf("omitWhy=false: code=%d omitWhy=%v", code, v.DigestOmitWhy)
+	}
+	if d, err := memory.Digest("claude"); err != nil || !strings.Contains(d, "(why: faster installs)") {
+		t.Fatalf("digest after omitWhy=false: %q (%v)", d, err)
+	}
+
+	if code, _ := req("POST", "/api/memory/digest", `{}`); code != http.StatusBadRequest {
+		t.Fatalf("empty body: code=%d, want 400", code)
+	}
+}
+
+// The Memory tab's Add takes a new memory's place from /api/memory's
+// globalKinds, so it is the rule memory_save keeps (memory.DefaultScope,
+// #8188), not a copy of it.
+func TestMemoryRouteNamesGlobalKinds(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	mux := http.NewServeMux()
+	memoryRoutes(mux)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest("GET", "/api/memory", nil))
+	var v struct {
+		GlobalKinds []string `json:"globalKinds"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &v); rec.Code != 200 || err != nil {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	if !slices.Equal(v.GlobalKinds, memory.GlobalKinds) || len(v.GlobalKinds) == 0 {
+		t.Fatalf("globalKinds %v, want %v", v.GlobalKinds, memory.GlobalKinds)
 	}
 }

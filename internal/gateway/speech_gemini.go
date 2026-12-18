@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
 
@@ -37,6 +38,13 @@ type vendorAsk struct {
 	// answer is given the request's context, for an answer that is a URL
 	// to fetch the audio from (DashScope's)
 	answer func(ctx context.Context, b []byte) (out []byte, ctype string, in, outTokens int, err error)
+	// sign, when set, signs the request in the vendor's own headers in
+	// place of p.Sign (openspeech's X-Api-Key, speech_volcengine.go)
+	sign func(http.Header)
+	// exchange, when set, asks the vendor itself, through client, in place
+	// of a POST of body: the answer's bytes for answer, and its status
+	// (openspeech's ASR socket)
+	exchange func(ctx context.Context, client *http.Client) ([]byte, int, error)
 }
 
 // geminiSpeechBase is the Gemini API base p is asked for model at, a
@@ -117,6 +125,9 @@ func (sp *speechRequest) nativeAt(p provider.Provider, model string) (*vendorAsk
 	if dashScopeAudio(p, model, catalog.ServesSpeech) {
 		return sp.dashScopeSpeech(p, model)
 	}
+	if res := volcSpeechResource(p, model, catalog.ServesSpeech); res != "" {
+		return sp.volcSpeech(p, res)
+	}
 	base := strings.TrimRight(geminiSpeechBase(p, model), "/")
 	if base == "" {
 		return nil, ""
@@ -150,7 +161,7 @@ func (sp *speechRequest) nativeAt(p provider.Provider, model string) (*vendorAsk
 			"speechConfig":       map[string]any{"voiceConfig": map[string]any{"prebuiltVoiceConfig": map[string]string{"voiceName": geminiVoice(str("voice"))}}},
 		},
 	})
-	url := base + provider.GeminiPath(model, false)
+	url := base + provider.GeminiPath(p.GeminiURLModel(model, model), false)
 	if p.IsVertex() {
 		url = base + provider.VertexWholePath(model)
 	}

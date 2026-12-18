@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"encoding/json"
+	"net/http"
 	"strings"
 
 	"github.com/yetone/magpie/internal/provider"
@@ -26,8 +27,9 @@ type usageSniffer struct {
 	// failed: what an explicit error event said; a terminal event can end
 	// the stream successfully or with a failure despite its HTTP 200.
 	failed string
-	// failedNamed: the status the error frame named for itself, when it
-	// named one (#4855); 0 when it didn't
+	// failedNamed: the status the error frame named for itself (#4855),
+	// else the one its code and words stand for (eventStatus, #9464)
+	// when that is a 429 or a 5xx; 0 for neither
 	failedNamed int
 	// tail: what a Chat stream's chunks say of its end (chatTail)
 	tail chatTail
@@ -36,6 +38,11 @@ type usageSniffer struct {
 	// resp: the Responses stream's own response, as far as it went: what
 	// a response.failed magpie ends it with carries (streamFailure)
 	resp respTail
+	// probe: the native tail of a reply asked for a short probe's worth
+	probe *probeTail
+	// prompt: the reply's prompt as one count, on a wire that counts it
+	// on more than one chunk (promptCount)
+	prompt promptCount
 }
 
 // respTail is what a Responses stream said of its response before it
@@ -71,6 +78,9 @@ func (s *usageSniffer) write(b []byte) {
 		s.buf = s.buf[i+1:]
 	}
 	if len(s.buf) > 1<<20 { // a runaway line is not one we can use
+		if s.probe != nil {
+			s.probe.invalid = true
+		}
 		s.buf = nil
 		s.data = nil
 	}
@@ -80,6 +90,9 @@ func (s *usageSniffer) line(line []byte) {
 	if len(line) == 0 {
 		s.flushEvent()
 		return
+	}
+	if s.probe != nil && bytes.HasPrefix(line, []byte("event:")) {
+		s.probe.named = true
 	}
 	if rest, ok := bytes.CutPrefix(line, []byte("event:")); ok && lastEvent(string(bytes.TrimSpace(rest))) {
 		s.ended = true // the name says so even when the data is too big to read
@@ -91,6 +104,9 @@ func (s *usageSniffer) line(line []byte) {
 	if rest, ok := bytes.CutPrefix(line, []byte("data:")); ok {
 		rest = bytes.TrimPrefix(rest, []byte{' '})
 		if len(s.data)+len(rest)+1 > 1<<20 {
+			if s.probe != nil {
+				s.probe.invalid = true
+			}
 			s.data = nil // never let an unbounded event accumulate
 			return
 		}
@@ -114,6 +130,9 @@ func (s *usageSniffer) flushEvent() {
 }
 
 func (s *usageSniffer) parse(b []byte) {
+	if s.probe != nil {
+		s.probe.see(b)
+	}
 	if s.sse && string(b) == "[DONE]" {
 		s.ended = true
 		return
@@ -144,6 +163,22 @@ func (s *usageSniffer) parse(b []byte) {
 			s.u.ErrType = provider.ErrorType(body)
 			if body != nil {
 				s.failedNamed = namedStatus(body)
+			}
+			if ev := string(b); s.failedNamed == 0 && !magpieSaid(ev) {
+				// else the status its code and words stand for, as the
+				// hold reads the frame held and a decoder reads it
+				// translated (eventStatus): a rate_limit_exceeded
+				// relayed on the last try was booked 200 (#9464). Only
+				// a rate limit or a server's failure, as textStatus
+				// reads words: a 4xx read from words ("invalid") would
+				// book a server_error as the request's fault, and its
+				// account would not rest; a request too long reads as
+				// one. Words magpie wrote name none, as namedStatusOf
+				// says (#4855): a peer's loop guard quotes the looped
+				// text, which may say "rate limit"
+				if st := eventStatus(ev); st == http.StatusTooManyRequests || st >= 500 {
+					s.failedNamed = st
+				}
 			}
 		}
 	}
@@ -180,8 +215,7 @@ func (s *usageSniffer) parse(b []byte) {
 			s.saw(v.ModelVersion)
 			s.u.add(Usage{ResponseID: v.ResponseID})
 			if u := v.UsageMetadata; u != nil {
-				s.u.add(Usage{Input: max(u.Prompt-u.Cached, 0), CacheRead: u.Cached,
-					Output: u.Candidates + u.Thoughts, Reasoning: u.Thoughts})
+				s.u.add(s.prompt.fit(Usage{CacheRead: u.Cached, Output: u.Candidates + u.Thoughts, Reasoning: u.Thoughts}, u.Prompt))
 			}
 		}
 	case provider.Chat:
@@ -198,7 +232,7 @@ func (s *usageSniffer) parse(b []byte) {
 				s.u.add(Usage{ResponseID: v.ID})
 			}
 			if v.Usage != nil {
-				s.u.add(v.Usage.usage())
+				s.u.add(v.Usage.streamed(&s.prompt))
 			}
 		}
 	case provider.Responses:

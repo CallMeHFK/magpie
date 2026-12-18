@@ -11,6 +11,7 @@
 /.overlay/
 /internal/conptypair/amd64/
 /internal/conptypair/arm64/
+/.amp/portals/*
 
 # fnOS packaging (see fnos/AGENTS.md): local artifacts and secrets
 fnos/app/magpie.fpk
