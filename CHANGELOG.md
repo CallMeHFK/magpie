@@ -4,6 +4,27 @@ All notable changes to the fnOS packaging in this fork. Upstream magpie
 changes are not duplicated here; each `fnos-vX.Y.Z` release names the
 upstream version it packages (see AGENTS/fnos release protocol).
 
+## [0.1.6165] - 2026-12-18
+
+### Changed
+
+- Track upstream [yetone/magpie v0.1.6165](https://github.com/yetone/magpie/releases/tag/v0.1.6165),
+  2700 commits past v0.1.4800. v0.1.6165 is the newest release that passes
+  the `stable-7` soak window (published 2026-12-11T01:23:23Z, cutoff
+  2026-12-11T01:31:34Z at selection). The scheduled sync had been failing
+  on a `.gitignore` content conflict since 12-08; this sync resolves it by
+  hand: upstream's new ignore entry (`/.amp/portals/*`) is kept in the
+  upstream block and the fork's fnOS block stays after it. No upstream
+  code is modified; `fnos/UPSTREAM_VERSION`, both compose image tags and
+  the FPK version pin 0.1.6165 (no fork revision suffix: no packaging
+  change since fnos-v0.1.4800).
+
+### Not run
+
+- A real device install and the unified-gateway path on hardware (no fnOS
+  device in this checkout). The Go suite is upstream's test.yml on this
+  PR; the bridge, packaging and a serve+bridge smoke test ran locally.
+
 ## [0.1.4800] - 2026-12-02
 
 ### Changed

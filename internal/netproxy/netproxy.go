@@ -76,20 +76,36 @@ func HTTP2Health() *http.HTTP2Config {
 // context names (With), or else the global one, which a host on the
 // user's own network goes around (onLAN).
 func Func(req *http.Request) (*url.URL, error) {
+	p, _, err := ForRequest(req)
+	return p, err
+}
+
+// ForRequest picks the same proxy as Func and says whether it came from
+// an explicit provider or magpie setting.
+func ForRequest(req *http.Request) (p *url.URL, configured bool, err error) {
 	if err := Held(req.Context()); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if loopback(req.URL.Hostname()) {
-		return nil, nil
+		return nil, false, nil
 	}
 	if c := choiceOf(req.Context()); c != "" {
-		return forChoice(c)
+		p, err := forChoice(c)
+		return p, p != nil, err
 	}
-	p, err := For(req.URL)
+	c := strings.TrimSpace(settings.Shared().Proxy)
+	p, err = forURL(req.URL, c)
 	if p != nil && onLAN(req.URL.Hostname()) {
-		return nil, nil
+		return nil, false, nil
 	}
-	return p, err
+	if p == nil {
+		return nil, false, err
+	}
+	if c != "" {
+		return p, true, err
+	}
+	ep, _ := fromEnv(req.URL)
+	return p, ep != nil, err
 }
 
 type choiceKey struct{}
@@ -263,6 +279,23 @@ func (d *dispatch) RoundTrip(req *http.Request) (*http.Response, error) {
 			return res, err
 		}
 	}
+	if g, ms, ok := groupFor(req); ok {
+		return throughGroup(req, g, ms, d.sendAt)
+	}
+	return d.sendAt(req)
+}
+
+// sendAt is send at each of a remote's addresses in turn (failingOver),
+// or at its one.
+func (d *dispatch) sendAt(req *http.Request) (*http.Response, error) {
+	if res, ok, err := failingOver(req, d.send); ok {
+		return res, err
+	}
+	return d.send(req)
+}
+
+// send is RoundTrip at one address.
+func (d *dispatch) send(req *http.Request) (*http.Response, error) {
 	if d.moved() {
 		d.CloseIdleConnections()
 	}
@@ -272,6 +305,16 @@ func (d *dispatch) RoundTrip(req *http.Request) (*http.Response, error) {
 	if r != (route{}) {
 		t = d.transport(r)
 	}
+	if FreshAsked(req.Context()) {
+		one := d.oneShot(t, r)
+		res, err := d.sendOn(one, r, req)
+		return dropAfter(one, res, err)
+	}
+	return d.sendOn(t, r, req)
+}
+
+// sendOn is send through t, the transport for r.
+func (d *dispatch) sendOn(t *http.Transport, r route, req *http.Request) (*http.Response, error) {
 	if r.resolve != "" {
 		// a rule is for a connection made direct: through a proxy, the
 		// proxy connects to the name itself
@@ -362,12 +405,12 @@ func (d *dispatch) transport(r route) *http.Transport {
 	if r.resolve != "" {
 		resolveTLS(t, r.resolve)
 	}
-	if isCalm(d.base) {
+	if pool, ok := calmed.Load(d.base); ok {
 		// a clone shares base's HTTP/2 connections, dialled through
 		// base's proxy, until it is given its own
 		t.TLSNextProto = nil
 		if !r.h1 {
-			CalmHTTP2(t)
+			CalmHTTP2WithPingInterval(t, pool.(*calmPool).pingInterval)
 		}
 	}
 	d.own[r] = t
@@ -419,7 +462,11 @@ func (d *dispatch) CloseIdleConnections() {
 
 // For is the proxy a request to u goes through; nil means direct.
 func For(u *url.URL) (*url.URL, error) {
-	switch s := strings.TrimSpace(settings.Shared().Proxy); s {
+	return forURL(u, strings.TrimSpace(settings.Shared().Proxy))
+}
+
+func forURL(u *url.URL, s string) (*url.URL, error) {
+	switch s {
 	case "direct":
 		return nil, nil
 	case "":

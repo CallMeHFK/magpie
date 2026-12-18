@@ -4,3 +4,9 @@
 # checkout with autocrlf on gave them CRLF and four went red (#1827).
 # internal/agent/testdata/.gitattributes keeps its real CRLF bytes.
 * text=auto eol=lf
+
+# fnOS fork: .gitignore is append-mostly on both sides (upstream adds its
+# entries; the fork keeps its fnOS packaging block at the end), and an
+# upstream tag that edits it stalled the scheduled sync twice (0.1.4800,
+# 0.1.6165) on a content conflict. Union-merge it: both sides' lines stay.
+.gitignore merge=union

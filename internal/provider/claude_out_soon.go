@@ -24,6 +24,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -32,6 +33,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/yetone/magpie/internal/dirent"
 	"github.com/yetone/magpie/internal/lazyre"
 )
 
@@ -45,17 +47,19 @@ var claudeLookEvery = time.Minute
 // claudeUsageWait.
 const claudeNearOutWait = time.Minute
 
-// claudeNearOut says the windows ws, of the account Claude Code is on, are
-// near out: one that stops the account for every model is at
-// codexNearShare or past.
-func claudeNearOut(ws []QuotaWindow, now time.Time) bool {
-	return usedPast(SubscriptionQuota{Windows: ws}, codexNearShare, now)
+// claudeNearOut says the windows ws, of user, the account Claude Code is
+// on, are near out: one that stops the account for every model is at
+// codexNearShare or past, or as near its usage cap (capNear), as Codex's
+// is (codexLookEvery).
+func claudeNearOut(user string, ws []QuotaWindow, now time.Time) bool {
+	q := SubscriptionQuota{Windows: ws}
+	return usedPast(q, codexNearShare, now) || capNear(q, AccountCapsOf("claude", user), 100-codexNearShare, now)
 }
 
 // claudeWaitOf is how long after e's last /usage run the next unasked one
 // of the account Claude Code is on is due.
-func claudeWaitOf(e claudeUsageEntry, now time.Time) time.Duration {
-	if e.ws != nil && claudeNearOut(e.windows(now), now) {
+func claudeWaitOf(user string, e claudeUsageEntry, now time.Time) time.Duration {
+	if e.ws != nil && claudeNearOut(user, e.windows(now), now) {
 		return min(e.wait, claudeNearOutWait)
 	}
 	return e.wait
@@ -77,7 +81,17 @@ func claudeLimitHitAfter(t time.Time) bool {
 var claudeTranscripts struct {
 	sync.Mutex
 	started bool
-	off     map[string]int64
+	gen     uint32                      // the scan's, marking the sessions it found
+	off     map[string]*claudeSessionAt // by session path
+	path    []byte                      // room for the path of the session looked up
+	line    []byte                      // room for a line longer than the reader's
+}
+
+// claudeSessionAt is how far a session was read, and the scan that last found
+// it.
+type claudeSessionAt struct {
+	at  int64
+	gen uint32
 }
 
 // claudeScanTail is the most of one session read by one scan: a refusal is
@@ -85,57 +99,118 @@ var claudeTranscripts struct {
 // since is read from its end.
 const claudeScanTail = 1 << 20
 
+// claudeLineKept is the most room for a line kept between scans: a scan
+// can read a line of up to claudeScanTail.
+const claudeLineKept = 64 << 10
+
 // scanClaudeLimits reads what Claude Code wrote to its sessions (each
 // project's *.jsonl) since the last scan and keeps the time of the latest
 // rate_limit refusal in claudeLimitHit. The first scan only marks where the
 // sessions end: what was refused before magpie looked is the startup
-// read's to tell. Its cost is a stat of each session and a read of what
-// was added to the ones written to.
+// read's to tell. Its cost is a listing of each project and a read of what
+// was added to the sessions written to. It runs once a minute: a
+// ReadDir, an lstat of each session and a path and a map made new for
+// them were ~1.2 MB a scan of ~600 sessions, so where the system lists a
+// folder with its files' sizes (dirent.Each, macOS) no session costs
+// anything, and the map is kept, a session gone since dropped from it.
 func scanClaudeLimits() {
 	c := &claudeTranscripts
 	c.Lock()
 	defer c.Unlock()
-	projects := filepath.Join(filepath.Dir(claudeCredentialsPath()), "projects")
-	dirs, _ := os.ReadDir(projects)
-	off := make(map[string]int64, len(c.off))
-	for _, d := range dirs {
-		root := filepath.Join(projects, d.Name())
-		if !d.IsDir() {
-			if fi, err := os.Stat(root); err != nil || !fi.IsDir() {
-				continue
+	if c.off == nil {
+		c.off = map[string]*claudeSessionAt{}
+	}
+	c.gen++
+	found := 0
+	session := func(root, name string, size int64) {
+		c.path = append(append(append(c.path[:0], root...), filepath.Separator), name...)
+		r := c.off[string(c.path)]
+		if r == nil {
+			r = &claudeSessionAt{at: -1}
+			c.off[string(c.path)] = r
+		}
+		if r.gen == c.gen {
+			return // found again, read again after a listing that failed
+		}
+		r.gen = c.gen
+		found++
+		switch {
+		case !c.started:
+			r.at = size
+		case r.at == size:
+		default:
+			r.at = scanClaudeSession(string(c.path), max(r.at, 0), size, &c.line)
+		}
+	}
+	project := func(root string) {
+		if dirent.Each(root, func(name string, s dirent.Stat) bool {
+			if s.Mode&fs.ModeDir != 0 || !strings.HasSuffix(name, ".jsonl") {
+				return true
 			}
+			size := s.Size
+			if s.Mode != 0 { // not a regular file: its own size, as an lstat has it
+				fi, err := os.Lstat(filepath.Join(root, name))
+				if err != nil {
+					return true
+				}
+				size = fi.Size()
+			}
+			session(root, name, size)
+			return true
+		}) {
+			return
 		}
 		files, _ := os.ReadDir(root)
 		for _, f := range files {
 			if f.IsDir() || !strings.HasSuffix(f.Name(), ".jsonl") {
 				continue
 			}
-			fi, err := f.Info()
-			if err != nil {
-				continue
-			}
-			path := filepath.Join(root, f.Name())
-			was, known := c.off[path]
-			switch {
-			case !c.started:
-				off[path] = fi.Size()
-			case known && was == fi.Size():
-				off[path] = was
-			default:
-				if !known {
-					was = 0 // a session begun since the last scan
-				}
-				off[path] = scanClaudeSession(path, was, fi.Size())
+			if fi, err := f.Info(); err == nil {
+				session(root, f.Name(), fi.Size())
 			}
 		}
 	}
-	c.off, c.started = off, true
+	projects := filepath.Join(filepath.Dir(claudeCredentialsPath()), "projects")
+	listed := dirent.Each(projects, func(name string, s dirent.Stat) bool {
+		root := filepath.Join(projects, name)
+		if s.Mode&fs.ModeDir == 0 {
+			if fi, err := os.Stat(root); err != nil || !fi.IsDir() {
+				return true
+			}
+		}
+		project(root)
+		return true
+	})
+	if !listed {
+		dirs, _ := os.ReadDir(projects)
+		for _, d := range dirs {
+			root := filepath.Join(projects, d.Name())
+			if !d.IsDir() {
+				if fi, err := os.Stat(root); err != nil || !fi.IsDir() {
+					continue
+				}
+			}
+			project(root)
+		}
+	}
+	if found < len(c.off) {
+		for p, r := range c.off {
+			if r.gen != c.gen {
+				delete(c.off, p) // gone since the last scan
+			}
+		}
+	}
+	if cap(c.line) > claudeLineKept {
+		c.line = nil
+	}
+	c.started = true
 }
 
 // scanClaudeSession reads path from from to size for rate_limit refusals,
 // and answers where it got to: the end of its last whole line, so a line
-// still being written is read whole next time.
-func scanClaudeSession(path string, from, size int64) int64 {
+// still being written is read whole next time. A line longer than the
+// reader's buffer is put together in *room.
+func scanClaudeSession(path string, from, size int64, room *[]byte) int64 {
 	if size < from {
 		from = 0 // written over
 	}
@@ -152,14 +227,14 @@ func scanClaudeSession(path string, from, size int64) int64 {
 	pos := start
 	if start > from {
 		// started mid-line: what is before the first newline is cut
-		skipped, err := r.ReadBytes('\n')
+		skipped, err := claudeLine(r, room)
 		pos += int64(len(skipped))
 		if err != nil {
 			return size // all one line not ended, longer than any refusal
 		}
 	}
 	for {
-		line, err := r.ReadBytes('\n')
+		line, err := claudeLine(r, room)
 		if err != nil {
 			return pos // the rest is a line not yet ended
 		}
@@ -167,6 +242,22 @@ func scanClaudeSession(path string, from, size int64) int64 {
 		noteClaudeModel(line)
 		noteClaudeRefusal(line)
 	}
+}
+
+// claudeLine is r's next line, with its newline, as ReadBytes has it, but
+// in r's buffer or *room rather than made new: valid until the next call.
+func claudeLine(r *bufio.Reader, room *[]byte) ([]byte, error) {
+	b, err := r.ReadSlice('\n')
+	if err != bufio.ErrBufferFull {
+		return b, err
+	}
+	l := append((*room)[:0], b...)
+	for err == bufio.ErrBufferFull {
+		b, err = r.ReadSlice('\n')
+		l = append(l, b...)
+	}
+	*room = l
+	return l, err
 }
 
 // claudeOnModels is the model families Claude Code answered on lately, by
@@ -394,7 +485,7 @@ const claudeSwitchSettles = time.Minute
 // Code's requests from its accounts: a refusal is then the gateway's, of
 // whichever accounts it tried.
 func keepClaudeRefusal(user string, since, now time.Time) {
-	if ClaudeThroughMagpie() && !SwitchOnly("claude") {
+	if claudeOnGateway("claude") {
 		return
 	}
 	r := &claudeRefused
@@ -427,7 +518,8 @@ func keepClaudeRefusal(user string, since, now time.Time) {
 // (StaleAllowance), so the look reads it even with allowances read only
 // when asked.
 func claudeLookDue() bool {
-	if leftAlone("claude") {
+	// nothing to move it to while the user keeps it where it is
+	if leftAlone("claude") || !autoSwitchOn("claude") {
 		return false
 	}
 	var active string
@@ -453,7 +545,7 @@ func claudeLookDue() bool {
 		StaleAllowance("claude", active)
 		return true
 	}
-	return e.ws != nil && claudeNearOut(e.windows(time.Now()), time.Now())
+	return e.ws != nil && claudeNearOut(active, e.windows(time.Now()), time.Now())
 }
 
 // claudeOn is the account the switch last found Claude Code on, and since
